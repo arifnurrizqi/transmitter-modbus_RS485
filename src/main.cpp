@@ -16,10 +16,43 @@ constexpr int lcdRows = 4;
 constexpr float nominalOhms = 100.0f;
 constexpr float referenceOhms = 430.0f;
 constexpr unsigned long sampleIntervalMs = 1000;
+constexpr unsigned long buttonDebounceMs = 25;
+
+struct Button {
+  int pin;
+  const char *name;
+  int lastReading;
+  int stableState;
+  unsigned long changedAt;
+};
+
+Button buttons[] = {
+    {4, "MENU/BACK", HIGH, HIGH, 0},
+    {32, "UP", HIGH, HIGH, 0},
+    {25, "DOWN", HIGH, HIGH, 0},
+    {27, "OK", HIGH, HIGH, 0},
+};
 
 Adafruit_MAX31865 rtd(rtdCs, rtdMosi, rtdMiso, rtdClock);
 hd44780_I2Cexp lcd;
 bool lcdReady = false;
+
+void pollButtons(unsigned long now) {
+  for (Button &button : buttons) {
+    const int reading = digitalRead(button.pin);
+    if (reading != button.lastReading) {
+      button.lastReading = reading;
+      button.changedAt = now;
+    }
+
+    if (reading != button.stableState &&
+        now - button.changedAt >= buttonDebounceMs) {
+      button.stableState = reading;
+      Serial.printf("BTN %s (GPIO%d) %s\n", button.name, button.pin,
+                    reading == LOW ? "DITEKAN" : "DILEPAS");
+    }
+  }
+}
 
 void showLine(uint8_t row, const char *message) {
   if (!lcdReady) {
@@ -35,6 +68,11 @@ void showLine(uint8_t row, const char *message) {
 
 void setup() {
   Serial.begin(115200);
+  for (const Button &button : buttons) {
+    pinMode(button.pin, INPUT_PULLUP);
+  }
+  Serial.println("Tes tombol aktif. Tekan MENU/BACK, UP, DOWN, atau OK.");
+
   Wire.begin(lcdSda, lcdScl, 100000);
   const int lcdStatus = lcd.begin(lcdColumns, lcdRows);
   lcdReady = lcdStatus == 0;
@@ -51,6 +89,15 @@ void setup() {
 }
 
 void loop() {
+  const unsigned long now = millis();
+  pollButtons(now);
+
+  static unsigned long lastSampleAt = now - sampleIntervalMs;
+  if (now - lastSampleAt < sampleIntervalMs) {
+    return;
+  }
+  lastSampleAt = now;
+
   const float temperature = rtd.temperature(nominalOhms, referenceOhms);
   const uint8_t fault = rtd.readFault();
   char message[lcdColumns + 1];
@@ -76,5 +123,4 @@ void loop() {
     Serial.printf("Suhu PT100: %.2f C\n", temperature);
   }
 
-  delay(sampleIntervalMs);
 }
