@@ -27,10 +27,10 @@ struct Button {
 };
 
 Button buttons[] = {
-    {4, "MENU/BACK", HIGH, HIGH, 0},
-    {32, "UP", HIGH, HIGH, 0},
-    {25, "DOWN", HIGH, HIGH, 0},
-    {27, "OK", HIGH, HIGH, 0},
+    {32, "MENU/BACK", HIGH, HIGH, 0},
+    {27, "UP", HIGH, HIGH, 0},
+    {4, "DOWN", HIGH, HIGH, 0},
+    {25, "OK", HIGH, HIGH, 0},
 };
 
 Adafruit_MAX31865 rtd(rtdCs, rtdMosi, rtdMiso, rtdClock);
