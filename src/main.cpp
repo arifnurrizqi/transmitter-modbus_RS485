@@ -1,5 +1,6 @@
 #include <Arduino.h>
 #include <Preferences.h>
+#include <ModbusRTUSlave.h>
 #include <Wire.h>
 #include <Adafruit_MAX31865.h>
 #include <hd44780.h>
@@ -14,6 +15,11 @@ constexpr int lcdSda = 21;
 constexpr int lcdScl = 22;
 constexpr int lcdColumns = 20;
 constexpr int lcdRows = 4;
+constexpr int modbusRx = 16;
+constexpr int modbusTx = 17;
+constexpr uint32_t modbusFormat = SERIAL_8N1;
+constexpr unsigned long modbusTimeoutMs = 5000;
+constexpr uint16_t invalidTemperature = 0x8000;
 constexpr float nominalOhms = 100.0f;
 constexpr float referenceOhms = 430.0f;
 constexpr unsigned long sampleIntervalMs = 1000;
@@ -21,9 +27,9 @@ constexpr unsigned long buttonDebounceMs = 25;
 constexpr unsigned long repeatDelayMs = 450;
 constexpr unsigned long repeatIntervalMs = 100;
 constexpr unsigned long baudRates[] = {9600, 19200};
-constexpr const char *configurationLabels[] = {"MODBUS SETTINGS", "CALIBRATION", "DEVICE SETTINGS"};
-constexpr const char *menuLabels[] = {"TAG NUMBER", "SLAVE ID", "BAUD RATE"};
-constexpr const char *calibrationLabels[] = {"CALL ZERO", "SPAN 1", "SPAN 2"};
+constexpr const char *configurationLabels[] = {"modbus settings", "calibration", "device settings"};
+constexpr const char *menuLabels[] = {"tag number", "slave ID", "baud rate"};
+constexpr const char *calibrationLabels[] = {"call zero", "span 1", "span 2"};
 constexpr const char *deviceLabels[] = {"Backlight LCD", "Reset Factory"};
 
 enum class Key { Back, Up, Down, Ok };
@@ -55,6 +61,9 @@ static_assert(sizeof(Settings) == 4, "Unexpected NVS record size");
 Adafruit_MAX31865 rtd(rtdCs, rtdMosi, rtdMiso, rtdClock);
 hd44780_I2Cexp lcd;
 Preferences preferences;
+ModbusRTUSlave modbus(Serial2);
+// FC04 offsets: signed temperature x10, RTD status, MAX31865 fault, tag number.
+uint16_t inputRegisters[] = {invalidTemperature, 3, 0, 101};
 Settings settings{101, 1, 0};
 Settings draft = settings;
 Screen screen = Screen::Main;
@@ -68,6 +77,30 @@ int tagDigit = 0;
 float temperature = NAN;
 uint8_t fault = 0;
 bool sampled = false;
+bool modbusOnline = false;
+unsigned long lastModbusRequest = 0;
+
+void startModbus() {
+  const unsigned long baud = baudRates[settings.baudIndex];
+  Serial2.end();
+  Serial2.begin(baud, modbusFormat, modbusRx, modbusTx);
+  modbus.begin(settings.slaveId, baud, modbusFormat);
+  modbusOnline = false;
+  Serial.printf("Modbus RTU: ID %u, %lu bps, 8N1\n",
+                unsigned(settings.slaveId), baud);
+}
+
+void pollModbus() {
+  const bool received = modbus.poll();
+  const unsigned long now = millis();
+  if (received) {
+    lastModbusRequest = now;
+  }
+  const bool online = received ||
+      (modbusOnline && now - lastModbusRequest < modbusTimeoutMs);
+  redraw = redraw || (screen == Screen::Main && online != modbusOnline);
+  modbusOnline = online;
+}
 
 void loadSettings() {
   nvsReady = preferences.begin("pt100", false);
@@ -87,6 +120,15 @@ void loadSettings() {
 bool temperatureValid() {
   return fault == 0 && isfinite(temperature) &&
          temperature >= -200.0f && temperature <= 850.0f;
+}
+
+void updateInputRegisters() {
+  inputRegisters[0] = temperatureValid()
+      ? static_cast<uint16_t>(static_cast<int16_t>(lroundf(temperature * 10.0f)))
+      : invalidTemperature;
+  inputRegisters[1] = fault != 0 ? 1 : temperatureValid() ? 0 : sampled ? 2 : 3;
+  inputRegisters[2] = fault;
+  inputRegisters[3] = settings.tag;
 }
 
 void handleKey(Key key) {
@@ -176,7 +218,13 @@ void handleKey(Key key) {
       } else if (key == Key::Ok) {
         if (nvsReady &&
             preferences.putBytes("settings-v1", &draft, sizeof(draft)) == sizeof(draft)) {
+          const bool serialChanged = draft.slaveId != settings.slaveId ||
+                                     draft.baudIndex != settings.baudIndex;
           settings = draft;
+          updateInputRegisters();
+          if (serialChanged) {
+            startModbus();
+          }
           Serial.printf("NVS tersimpan: TT-%03u, ID %u, %lu bps\n",
                         unsigned(settings.tag), unsigned(settings.slaveId),
                         baudRates[settings.baudIndex]);
@@ -254,27 +302,27 @@ void drawScreen() {
       snprintf(line, sizeof(line), "TT-%03u        PT-100", unsigned(settings.tag));
       showLine(0, line);
       if (temperatureValid()) {
-        snprintf(line, sizeof(line), "TEMP   : %.1f %c C", temperature, 223);
+        snprintf(line, sizeof(line), "Temp   : %.1f %cC", temperature, 223);
       } else {
-        snprintf(line, sizeof(line), "TEMP   : --.- %c C", 223);
+        snprintf(line, sizeof(line), "Temp   : --.- %cC", 223);
       }
       showLine(1, line);
-      showLine(2, "COM    : OFF");
+      showLine(2, modbusOnline ? "Com    : ok" : "Com    : off");
       if (fault != 0) {
-        snprintf(line, sizeof(line), "STATUS : FAULT 0x%02X", unsigned(fault));
+        snprintf(line, sizeof(line), "Status : fault 0x%02X", unsigned(fault));
       } else {
-        snprintf(line, sizeof(line), "STATUS : %s",
-                 temperatureValid() ? "NORMAL" : sampled ? "INVALID" : "WAITING");
+        snprintf(line, sizeof(line), "Status : %s",
+                 temperatureValid() ? "normal" : sampled ? "invalid" : "waiting");
       }
       showLine(3, line);
       return;
     case Screen::DeviceInfo:
       showLine(0, "--DEVICE INFO--");
-      snprintf(line, sizeof(line), "SLAVE ID : %03u", unsigned(settings.slaveId));
+      snprintf(line, sizeof(line), "Slave ID : %03u", unsigned(settings.slaveId));
       showLine(1, line);
-      snprintf(line, sizeof(line), "BAUD     : %lu Bps", baudRates[settings.baudIndex]);
+      snprintf(line, sizeof(line), "Baud     : %lu Bps", baudRates[settings.baudIndex]);
       showLine(2, line);
-      showLine(3, "PARITY   : 8N1");
+      showLine(3, "Parity   : 8N1");
       return;
     case Screen::Configuration:
       showMenu("--CONFIGURATION--", configurationLabels, 3, configurationItem);
@@ -343,9 +391,14 @@ void setup() {
 
   rtd.begin(MAX31865_3WIRE);
   rtd.enable50Hz(true);
+  updateInputRegisters();
+  modbus.configureInputRegisters(inputRegisters,
+                                 sizeof(inputRegisters) / sizeof(inputRegisters[0]));
+  startModbus();
 }
 
 void loop() {
+  pollModbus();
   const unsigned long now = millis();
   pollButtons(now);
 
@@ -355,6 +408,7 @@ void loop() {
     temperature = rtd.temperature(nominalOhms, referenceOhms);
     fault = rtd.readFault();
     sampled = true;
+    updateInputRegisters();
     redraw = redraw || screen == Screen::Main;
     if (fault != 0) {
       Serial.printf("Bacaan PT100 gagal, fault MAX31865 0x%02X\n",
