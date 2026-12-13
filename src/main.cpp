@@ -2,15 +2,13 @@
 #include <Preferences.h>
 #include <ModbusRTUSlave.h>
 #include <Wire.h>
-#include <Adafruit_MAX31865.h>
+#include <Adafruit_SHT31.h>
 #include <hd44780.h>
 #include <hd44780ioClass/hd44780_I2Cexp.h>
 
 namespace {
-constexpr int rtdCs = 5;
-constexpr int rtdMosi = 23;
-constexpr int rtdMiso = 19;
-constexpr int rtdClock = 18;
+constexpr uint8_t shtAddress = 0x44;
+constexpr uint8_t alternateShtAddress = 0x45;
 constexpr int lcdSda = 21;
 constexpr int lcdScl = 22;
 constexpr int lcdColumns = 20;
@@ -20,8 +18,9 @@ constexpr int modbusTx = 17;
 constexpr uint32_t modbusFormat = SERIAL_8N1;
 constexpr unsigned long modbusTimeoutMs = 5000;
 constexpr uint16_t invalidTemperature = 0x8000;
-constexpr float nominalOhms = 100.0f;
-constexpr float referenceOhms = 430.0f;
+constexpr uint16_t invalidHumidity = 0xFFFF;
+constexpr int tempOffsetLimit = 100;  // Tenths of a degree Celsius.
+constexpr int rhOffsetLimit = 200;    // Tenths of a percentage point.
 constexpr unsigned long sampleIntervalMs = 1000;
 constexpr unsigned long buttonDebounceMs = 25;
 constexpr unsigned long repeatDelayMs = 450;
@@ -29,11 +28,11 @@ constexpr unsigned long repeatIntervalMs = 100;
 constexpr unsigned long baudRates[] = {9600, 19200};
 constexpr const char *configurationLabels[] = {"modbus settings", "calibration", "device settings"};
 constexpr const char *menuLabels[] = {"tag number", "slave ID", "baud rate"};
-constexpr const char *calibrationLabels[] = {"call zero", "span 1", "span 2"};
+constexpr const char *calibrationLabels[] = {"Temp Offset", "RH Offset"};
 constexpr const char *deviceLabels[] = {"Backlight LCD", "Reset Factory"};
 
 enum class Key { Back, Up, Down, Ok };
-enum class Screen { Main, DeviceInfo, Configuration, Modbus, Calibration, Device, Unavailable, Edit, Backlight, Confirm };
+enum class Screen { Main, DeviceInfo, Configuration, Modbus, Calibration, Device, Calibrate, Edit, Backlight, Confirm };
 
 struct Button {
   Button(int gpio, Key action) : pin(gpio), key(action) {}
@@ -57,19 +56,23 @@ struct Settings {
   uint8_t baudIndex;
   uint8_t backlight;
   uint8_t reserved;
+  int16_t tempOffset;
+  int16_t rhOffset;
 };
 constexpr size_t legacySettingsSize = 4;
-static_assert(offsetof(Settings, backlight) == legacySettingsSize && sizeof(Settings) == 6,
+constexpr size_t v2SettingsSize = 6;
+static_assert(offsetof(Settings, backlight) == legacySettingsSize &&
+              offsetof(Settings, tempOffset) == v2SettingsSize && sizeof(Settings) == 10,
               "Unexpected NVS record layout");
-constexpr char settingsKey[] = "settings-v2";
-constexpr Settings defaultSettings{101, 1, 0, 1, 0};
+constexpr char settingsKey[] = "settings-v3";
+constexpr Settings defaultSettings{101, 1, 0, 1, 0, 0, 0};
 
-Adafruit_MAX31865 rtd(rtdCs, rtdMosi, rtdMiso, rtdClock);
+Adafruit_SHT31 sensor;
 hd44780_I2Cexp lcd;
 Preferences preferences;
 ModbusRTUSlave modbus(Serial2);
-// FC04 offsets: signed temperature x10, RTD status, MAX31865 fault, tag number.
-uint16_t inputRegisters[] = {invalidTemperature, 3, 0, 101};
+// FC04 offsets: signed temperature x10, status, diagnostic, tag, unsigned RH x10.
+uint16_t inputRegisters[] = {invalidTemperature, 3, 0, defaultSettings.tag, invalidHumidity};
 Settings settings = defaultSettings;
 Settings draft = settings;
 Screen screen = Screen::Main;
@@ -81,7 +84,9 @@ bool redraw = true;
 int menuItem = 0;
 int configurationItem = 0;
 int tagDigit = 0;
-float temperature = NAN;
+float rawTemperature = NAN;
+float rawHumidity = NAN;
+bool sensorReady = false;
 uint8_t fault = 0;
 bool sampled = false;
 bool modbusOnline = false;
@@ -116,30 +121,70 @@ void loadSettings() {
     return;
   }
   Settings saved = defaultSettings;
-  const bool hasCurrent = preferences.isKey(settingsKey);
-  const char *key = hasCurrent ? settingsKey : "settings-v1";
-  const size_t size = hasCurrent ? sizeof(saved) : legacySettingsSize;
+  const char *key = settingsKey;
+  size_t size = sizeof(saved);
+  if (!preferences.isKey(key)) {
+    const bool hasV2 = preferences.isKey("settings-v2");
+    key = hasV2 ? "settings-v2" : "settings-v1";
+    size = hasV2 ? v2SettingsSize : legacySettingsSize;
+  }
   if (preferences.isKey(key) && preferences.getBytesLength(key) == size &&
       preferences.getBytes(key, &saved, size) == size &&
       saved.tag <= 999 && saved.slaveId >= 1 && saved.slaveId <= 247 &&
       saved.baudIndex < sizeof(baudRates) / sizeof(baudRates[0]) &&
-      saved.backlight <= 1) {
+      saved.backlight <= 1 &&
+      abs(saved.tempOffset) <= tempOffsetLimit && abs(saved.rhOffset) <= rhOffsetLimit) {
     settings = saved;
   }
 }
 
-bool temperatureValid() {
-  return fault == 0 && isfinite(temperature) &&
-         temperature >= -200.0f && temperature <= 850.0f;
+bool sampleValid() {
+  return fault == 0 && isfinite(rawTemperature) && isfinite(rawHumidity) &&
+         rawTemperature >= -40.0f && rawTemperature <= 125.0f &&
+         rawHumidity >= 0.0f && rawHumidity <= 100.0f;
+}
+
+float temperature() {
+  return rawTemperature + settings.tempOffset / 10.0f;
+}
+
+float humidity() {
+  return constrain(rawHumidity + settings.rhOffset / 10.0f, 0.0f, 100.0f);
 }
 
 void updateInputRegisters() {
-  inputRegisters[0] = temperatureValid()
-      ? static_cast<uint16_t>(static_cast<int16_t>(lroundf(temperature * 10.0f)))
+  const bool valid = sampleValid();
+  inputRegisters[0] = valid
+      ? static_cast<uint16_t>(static_cast<int16_t>(lroundf(temperature() * 10.0f)))
       : invalidTemperature;
-  inputRegisters[1] = fault != 0 ? 1 : temperatureValid() ? 0 : sampled ? 2 : 3;
+  inputRegisters[1] = fault != 0 ? 1 : valid ? 0 : sampled ? 2 : 3;
   inputRegisters[2] = fault;
   inputRegisters[3] = settings.tag;
+  inputRegisters[4] = valid ? static_cast<uint16_t>(lroundf(humidity() * 10.0f))
+                            : invalidHumidity;
+}
+
+void sampleSensor() {
+  if (!sensorReady) {
+    sensorReady = sensor.begin(shtAddress) || sensor.begin(alternateShtAddress);
+  }
+  fault = 0;
+  if (!sensorReady) {
+    fault = 1;
+  } else if (!sensor.readBoth(&rawTemperature, &rawHumidity)) {
+    fault = 2;
+    sensorReady = false;
+  }
+
+  sampled = true;
+  updateInputRegisters();
+  if (fault != 0) {
+    Serial.printf("SHT31 gagal (diagnostik %u)\n", unsigned(fault));
+  } else if (sampleValid()) {
+    Serial.printf("SHT31: %.2f C, %.2f %%RH\n", temperature(), humidity());
+  } else {
+    Serial.println("Bacaan SHT31 tidak valid");
+  }
 }
 
 void handleKey(Key key) {
@@ -178,7 +223,7 @@ void handleKey(Key key) {
     case Screen::Modbus:
     case Screen::Calibration:
     case Screen::Device: {
-      const int itemCount = screen == Screen::Device ? 2 : 3;
+      const int itemCount = screen == Screen::Modbus ? 3 : 2;
       if (key == Key::Back) {
         screen = Screen::Configuration;
       } else if (adjust) {
@@ -193,14 +238,22 @@ void handleKey(Key key) {
           saveFailed = false;
           screen = menuItem == 0 ? Screen::Backlight : Screen::Confirm;
         } else {
-          screen = Screen::Unavailable;
+          draft = settings;
+          screen = Screen::Calibrate;
         }
       }
       break;
     }
-    case Screen::Unavailable:
-      if (key == Key::Back || key == Key::Ok) {
+    case Screen::Calibrate:
+      if (key == Key::Back) {
         screen = Screen::Calibration;
+      } else if (key == Key::Ok) {
+        saveFailed = false;
+        screen = Screen::Confirm;
+      } else if (adjust) {
+        int16_t &offset = menuItem == 0 ? draft.tempOffset : draft.rhOffset;
+        const int limit = menuItem == 0 ? tempOffsetLimit : rhOffsetLimit;
+        offset = constrain(offset + (up ? 1 : -1), -limit, limit);
       }
       break;
     case Screen::Edit:
@@ -239,8 +292,9 @@ void handleKey(Key key) {
       break;
     case Screen::Confirm:
       if (key == Key::Back) {
-        screen = configurationItem != 2 ? Screen::Edit :
-                 menuItem == 0 ? Screen::Backlight : Screen::Device;
+        constexpr Screen editScreens[] = {Screen::Edit, Screen::Calibrate, Screen::Backlight};
+        screen = configurationItem == 2 && menuItem == 1
+            ? Screen::Device : editScreens[configurationItem];
       } else if (key == Key::Ok) {
         if (nvsReady &&
             preferences.putBytes(settingsKey, &draft, sizeof(draft)) == sizeof(draft)) {
@@ -281,7 +335,9 @@ void pollButtons(unsigned long now) {
         handleKey(button.key);
       }
     }
-    if (lcdReady && screen == Screen::Edit && menuItem != 2 &&
+    const bool canRepeat = screen == Screen::Calibrate ||
+                           (screen == Screen::Edit && menuItem != 2);
+    if (lcdReady && canRepeat &&
         (button.key == Key::Up || button.key == Key::Down) &&
         reading == LOW && button.stableState == LOW &&
         now - button.repeatAt >= button.repeatWait) {
@@ -325,22 +381,22 @@ void drawScreen() {
   char line[lcdColumns + 1];
   switch (screen) {
     case Screen::Main:
-      snprintf(line, sizeof(line), "TT-%03u        PT-100", unsigned(settings.tag));
+      snprintf(line, sizeof(line), "TT-%03u SHT31 COM:%s",
+               unsigned(settings.tag), modbusOnline ? "OK" : "OFF");
       showLine(0, line);
-      if (temperatureValid()) {
-        snprintf(line, sizeof(line), "Temp   : %.1f %cC", temperature, 223);
+      if (sampleValid()) {
+        snprintf(line, sizeof(line), "Temp   : %.1f %cC", temperature(), 223);
+        showLine(1, line);
+        snprintf(line, sizeof(line), "RH     : %.1f %%RH", humidity());
+        showLine(2, line);
       } else {
-        snprintf(line, sizeof(line), "Temp   : --.- %cC", 223);
+        showLine(1, "Temp   : --.- \xDF" "C");
+        showLine(2, "RH     : --.- %RH");
       }
-      showLine(1, line);
-      showLine(2, modbusOnline ? "Com    : ok" : "Com    : off");
-      if (fault != 0) {
-        snprintf(line, sizeof(line), "Status : fault 0x%02X", unsigned(fault));
-      } else {
-        snprintf(line, sizeof(line), "Status : %s",
-                 temperatureValid() ? "normal" : sampled ? "invalid" : "waiting");
-      }
-      showLine(3, line);
+      showLine(3, fault == 1 ? "Status : no sensor" :
+                  fault == 2 ? "Status : read error" :
+                  sampleValid() ? "Status : normal" :
+                  sampled ? "Status : invalid" : "Status : waiting");
       return;
     case Screen::DeviceInfo:
       showLine(0, "--DEVICE INFO--");
@@ -357,16 +413,10 @@ void drawScreen() {
       showMenu("--MODBUS SETTING--", menuLabels, 3, menuItem);
       return;
     case Screen::Calibration:
-      showMenu("--CALIBRATION--", calibrationLabels, 3, menuItem);
+      showMenu("--CALIBRATION--", calibrationLabels, 2, menuItem);
       return;
     case Screen::Device:
       showMenu("--DEVICE SETTINGS--", deviceLabels, 2, menuItem);
-      return;
-    case Screen::Unavailable:
-      showLine(0, calibrationLabels[menuItem]);
-      showLine(1, "Belum tersedia");
-      showLine(2, "");
-      showLine(3, "OK/BACK: Kembali");
       return;
     case Screen::Backlight:
       showLine(0, "Backlight LCD");
@@ -374,9 +424,29 @@ void drawScreen() {
       showLine(2, "OFF: redup di utama");
       showLine(3, "OK:Lanjut BACK:Batal");
       return;
+    case Screen::Calibrate:
     case Screen::Edit:
     case Screen::Confirm:
       break;
+  }
+
+  if (configurationItem == 1) {
+    const bool temp = menuItem == 0;
+    const float offset = (temp ? draft.tempOffset : draft.rhOffset) / 10.0f;
+    showLine(0, saveFailed && screen == Screen::Confirm ? "Gagal simpan ke NVS" :
+                screen == Screen::Confirm ? "Simpan koreksi?" : calibrationLabels[menuItem]);
+    snprintf(line, sizeof(line), "Offset: %+.1f %s", offset, temp ? "C" : "%RH");
+    showLine(1, line);
+    if (sampleValid()) {
+      const float corrected = temp ? rawTemperature + offset
+                                   : constrain(rawHumidity + offset, 0.0f, 100.0f);
+      snprintf(line, sizeof(line), "Hasil : %.1f %s", corrected, temp ? "C" : "%RH");
+      showLine(2, line);
+    } else {
+      showLine(2, "Sensor belum valid");
+    }
+    showLine(3, screen == Screen::Confirm ? "OK:Simpan BACK:Edit" : "OK:Lanjut BACK:Batal");
+    return;
   }
 
   if (screen == Screen::Confirm && configurationItem == 2) {
@@ -432,8 +502,6 @@ void setup() {
     Serial.printf("LCD I2C gagal dimulai (kode %d)\n", lcdStatus);
   }
 
-  rtd.begin(MAX31865_3WIRE);
-  rtd.enable50Hz(true);
   updateInputRegisters();
   modbus.configureInputRegisters(inputRegisters,
                                  sizeof(inputRegisters) / sizeof(inputRegisters[0]));
@@ -448,20 +516,9 @@ void loop() {
   static unsigned long lastSampleAt = now - sampleIntervalMs;
   if (now - lastSampleAt >= sampleIntervalMs) {
     lastSampleAt = now;
-    temperature = rtd.temperature(nominalOhms, referenceOhms);
-    fault = rtd.readFault();
-    sampled = true;
-    updateInputRegisters();
-    redraw = redraw || screen == Screen::Main;
-    if (fault != 0) {
-      Serial.printf("Bacaan PT100 gagal, fault MAX31865 0x%02X\n",
-                    unsigned(fault));
-      rtd.clearFault();
-    } else if (temperatureValid()) {
-      Serial.printf("Suhu PT100: %.2f C\n", temperature);
-    } else {
-      Serial.println("Bacaan PT100 di luar rentang atau tidak valid");
-    }
+    sampleSensor();
+    redraw = redraw || screen == Screen::Main || screen == Screen::Calibrate ||
+                         (screen == Screen::Confirm && configurationItem == 1);
   }
   if (lcdReady && redraw) {
     const bool light = settings.backlight || screen != Screen::Main;
