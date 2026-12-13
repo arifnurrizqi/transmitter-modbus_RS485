@@ -33,7 +33,7 @@ constexpr const char *calibrationLabels[] = {"call zero", "span 1", "span 2"};
 constexpr const char *deviceLabels[] = {"Backlight LCD", "Reset Factory"};
 
 enum class Key { Back, Up, Down, Ok };
-enum class Screen { Main, DeviceInfo, Configuration, Modbus, Calibration, Device, Unavailable, Edit, Confirm };
+enum class Screen { Main, DeviceInfo, Configuration, Modbus, Calibration, Device, Unavailable, Edit, Backlight, Confirm };
 
 struct Button {
   Button(int gpio, Key action) : pin(gpio), key(action) {}
@@ -55,8 +55,14 @@ struct Settings {
   uint16_t tag;
   uint8_t slaveId;
   uint8_t baudIndex;
+  uint8_t backlight;
+  uint8_t reserved;
 };
-static_assert(sizeof(Settings) == 4, "Unexpected NVS record size");
+constexpr size_t legacySettingsSize = 4;
+static_assert(offsetof(Settings, backlight) == legacySettingsSize && sizeof(Settings) == 6,
+              "Unexpected NVS record layout");
+constexpr char settingsKey[] = "settings-v2";
+constexpr Settings defaultSettings{101, 1, 0, 1, 0};
 
 Adafruit_MAX31865 rtd(rtdCs, rtdMosi, rtdMiso, rtdClock);
 hd44780_I2Cexp lcd;
@@ -64,10 +70,11 @@ Preferences preferences;
 ModbusRTUSlave modbus(Serial2);
 // FC04 offsets: signed temperature x10, RTD status, MAX31865 fault, tag number.
 uint16_t inputRegisters[] = {invalidTemperature, 3, 0, 101};
-Settings settings{101, 1, 0};
+Settings settings = defaultSettings;
 Settings draft = settings;
 Screen screen = Screen::Main;
 bool lcdReady = false;
+bool backlightLit = false;
 bool nvsReady = false;
 bool saveFailed = false;
 bool redraw = true;
@@ -108,11 +115,15 @@ void loadSettings() {
     Serial.println("NVS gagal dibuka. Menggunakan pengaturan bawaan.");
     return;
   }
-  Settings saved{};
-  if (preferences.getBytesLength("settings-v1") == sizeof(saved) &&
-      preferences.getBytes("settings-v1", &saved, sizeof(saved)) == sizeof(saved) &&
+  Settings saved = defaultSettings;
+  const bool hasCurrent = preferences.isKey(settingsKey);
+  const char *key = hasCurrent ? settingsKey : "settings-v1";
+  const size_t size = hasCurrent ? sizeof(saved) : legacySettingsSize;
+  if (preferences.isKey(key) && preferences.getBytesLength(key) == size &&
+      preferences.getBytes(key, &saved, size) == size &&
       saved.tag <= 999 && saved.slaveId >= 1 && saved.slaveId <= 247 &&
-      saved.baudIndex < sizeof(baudRates) / sizeof(baudRates[0])) {
+      saved.baudIndex < sizeof(baudRates) / sizeof(baudRates[0]) &&
+      saved.backlight <= 1) {
     settings = saved;
   }
 }
@@ -177,6 +188,10 @@ void handleKey(Key key) {
           draft = settings;
           tagDigit = 0;
           screen = Screen::Edit;
+        } else if (screen == Screen::Device) {
+          draft = menuItem == 0 ? settings : defaultSettings;
+          saveFailed = false;
+          screen = menuItem == 0 ? Screen::Backlight : Screen::Confirm;
         } else {
           screen = Screen::Unavailable;
         }
@@ -185,7 +200,7 @@ void handleKey(Key key) {
     }
     case Screen::Unavailable:
       if (key == Key::Back || key == Key::Ok) {
-        screen = configurationItem == 1 ? Screen::Calibration : Screen::Device;
+        screen = Screen::Calibration;
       }
       break;
     case Screen::Edit:
@@ -212,12 +227,23 @@ void handleKey(Key key) {
         }
       }
       break;
+    case Screen::Backlight:
+      if (key == Key::Back) {
+        screen = Screen::Device;
+      } else if (key == Key::Ok) {
+        saveFailed = false;
+        screen = Screen::Confirm;
+      } else if (adjust) {
+        draft.backlight = !draft.backlight;
+      }
+      break;
     case Screen::Confirm:
       if (key == Key::Back) {
-        screen = Screen::Edit;
+        screen = configurationItem != 2 ? Screen::Edit :
+                 menuItem == 0 ? Screen::Backlight : Screen::Device;
       } else if (key == Key::Ok) {
         if (nvsReady &&
-            preferences.putBytes("settings-v1", &draft, sizeof(draft)) == sizeof(draft)) {
+            preferences.putBytes(settingsKey, &draft, sizeof(draft)) == sizeof(draft)) {
           const bool serialChanged = draft.slaveId != settings.slaveId ||
                                      draft.baudIndex != settings.baudIndex;
           settings = draft;
@@ -225,9 +251,9 @@ void handleKey(Key key) {
           if (serialChanged) {
             startModbus();
           }
-          Serial.printf("NVS tersimpan: TT-%03u, ID %u, %lu bps\n",
+          Serial.printf("NVS tersimpan: TT-%03u, ID %u, %lu bps, backlight %s\n",
                         unsigned(settings.tag), unsigned(settings.slaveId),
-                        baudRates[settings.baudIndex]);
+                        baudRates[settings.baudIndex], settings.backlight ? "ON" : "OFF");
           screen = Screen::Main;
         } else {
           saveFailed = true;
@@ -337,14 +363,30 @@ void drawScreen() {
       showMenu("--DEVICE SETTINGS--", deviceLabels, 2, menuItem);
       return;
     case Screen::Unavailable:
-      showLine(0, configurationItem == 1 ? calibrationLabels[menuItem] : deviceLabels[menuItem]);
+      showLine(0, calibrationLabels[menuItem]);
       showLine(1, "Belum tersedia");
       showLine(2, "");
       showLine(3, "OK/BACK: Kembali");
       return;
+    case Screen::Backlight:
+      showLine(0, "Backlight LCD");
+      showLine(1, draft.backlight ? "ON" : "OFF");
+      showLine(2, "OFF: redup di utama");
+      showLine(3, "OK:Lanjut BACK:Batal");
+      return;
     case Screen::Edit:
     case Screen::Confirm:
       break;
+  }
+
+  if (screen == Screen::Confirm && configurationItem == 2) {
+    const bool reset = menuItem == 1;
+    showLine(0, saveFailed ? "Gagal simpan ke NVS" :
+                reset ? "Reset ke bawaan?" : "Simpan backlight?");
+    showLine(1, reset ? "TT-101 / ID 001" : draft.backlight ? "ON" : "OFF");
+    showLine(2, reset ? "9600 bps / Lampu ON" : "");
+    showLine(3, "OK:Ya   BACK:Batal");
+    return;
   }
 
   if (menuItem == 0) {
@@ -385,6 +427,7 @@ void setup() {
   lcdReady = lcdStatus == 0;
   if (lcdReady) {
     lcd.backlight();
+    backlightLit = true;
   } else {
     Serial.printf("LCD I2C gagal dimulai (kode %d)\n", lcdStatus);
   }
@@ -421,6 +464,15 @@ void loop() {
     }
   }
   if (lcdReady && redraw) {
+    const bool light = settings.backlight || screen != Screen::Main;
+    if (light != backlightLit) {
+      if (light) {
+        lcd.backlight();
+      } else {
+        lcd.noBacklight();
+      }
+      backlightLit = light;
+    }
     drawScreen();
     redraw = false;
   }

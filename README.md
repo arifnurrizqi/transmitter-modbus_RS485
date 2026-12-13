@@ -45,7 +45,9 @@ LCD menampilkan satu angka desimal. Jika pembacaan RTD gagal, suhu tampil sebaga
 - Tekan **MENU/BACK** dari layar utama untuk membuka **CONFIGURATION**. Gunakan **UP/DOWN** untuk memilih item, **OK** untuk masuk, dan **MENU/BACK** untuk kembali.
 - Di **MODBUS SETTINGS**, ubah **Tag Number** (`TT-000`–`TT-999`), **Slave ID** (1–247), atau **Baud Rate** (9600 atau 19200 bps). Saat mengedit tag, **UP/DOWN** mengubah digit aktif dan **OK** maju ke digit berikutnya.
 - Tekan **OK** di layar konfirmasi untuk menyimpan ke NVS. Nilai yang tersimpan dimuat kembali setelah restart. Nilai bawaan adalah `TT-101`, Slave ID **1**, dan **9600 bps**. Perubahan Slave ID atau baud rate berlaku langsung setelah penyimpanan berhasil. Sesuaikan master sebelum melanjutkan polling.
-- **CALIBRATION** dan **DEVICE SETTINGS** sudah dapat dibuka. Fungsi `call zero`, `span 1`, `span 2`, `Backlight LCD`, dan `Reset Factory` masih dalam tahap menu dan menampilkan `Belum tersedia` saat dipilih.
+- Di **DEVICE SETTINGS → Backlight LCD**, pilih **ON** atau **OFF** dengan **UP/DOWN**, lalu konfirmasi dengan **OK**. Pilihan disimpan ke NVS. Dalam mode **OFF**, lampu padam di layar utama dan menyala sementara saat membuka menu atau **DEVICE INFO**.
+- **DEVICE SETTINGS → Reset Factory** meminta konfirmasi sebelum menyimpan nilai bawaan `TT-101`, Slave ID **1**, **9600 bps**, dan backlight **ON**. Tekan **MENU/BACK** untuk membatalkan. Jika pengaturan Modbus berubah setelah reset, sesuaikan master sebelum polling lagi.
+- Di **CALIBRATION**, `call zero`, `span 1`, dan `span 2` masih menampilkan `Belum tersedia`.
 
 ## Peta register Modbus
 
